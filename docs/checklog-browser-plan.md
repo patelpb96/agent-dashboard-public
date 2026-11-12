@@ -191,7 +191,7 @@ deterministic; it defaults to `datetime.now().replace(second=0, microsecond=0)`.
 
 **Cleaning text.** One helper for every string that comes from a file: not a `str` → `None`; cut to twice the
 cap; replace control characters, line and paragraph separators and bidirectional controls
-(`[\x00-\x1f\x7f-\x9f؜‎‏  ‪-‮⁦-⁩]`) with a space; drop lone surrogates
+(`[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]`) with a space; drop lone surrogates
 (`.encode("utf-8", "replace").decode("utf-8")`); strip; cut to the cap, ending in `…` when cut; empty → `None`.
 After this every string can be JSON-encoded and UTF-8 encoded without error.
 
