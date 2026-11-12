@@ -3,6 +3,7 @@
 Reads ~/.claude/jobs/*/state.json (+ timeline.jsonl tail) and ~/.claude/sessions/*.json.
 Stdlib only. Binds to 127.0.0.1. Run:  python server.py  (then open http://127.0.0.1:8765)
 `python server.py --status` says whether it is running and, if not, how it last stopped (runstate.py).
+/api/checks (and /series, /days, /notes) browse an optional check log, read-only (checks.py).
 """
 import json
 import os
@@ -18,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import checks
 import runstate
 import waits
 from graph import ACTIVE_S, GraphStore
@@ -38,7 +40,9 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 JSON = "application/json; charset=utf-8"
 STATIC = {"/space.jpg": ("space.jpg", "image/jpeg"), "/plane.js": ("plane.js", "application/javascript; charset=utf-8"),
           "/jev.js": ("jev.js", "application/javascript; charset=utf-8"),
-          "/filters.js": ("filters.js", "application/javascript; charset=utf-8")}
+          "/filters.js": ("filters.js", "application/javascript; charset=utf-8"),
+          "/checklog.js": ("checklog.js", "application/javascript; charset=utf-8"),
+          "/checklog-panel.js": ("checklog-panel.js", "application/javascript; charset=utf-8")}
 
 
 def read_json(path):
@@ -427,6 +431,9 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/waits":
             body = json.dumps(waits_payload(), ensure_ascii=False).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", body)
+        elif route == "/api/checks" or route.startswith("/api/checks/"):
+            code, payload = checks.handle(route, query, self.headers.get("X-Agent-Dash"))
+            self._send(code, JSON, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         elif route in STATIC:
             name, ctype = STATIC[route]
             self._send(200, ctype, (HERE / name).read_bytes())

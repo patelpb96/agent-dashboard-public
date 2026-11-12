@@ -14,6 +14,8 @@
   AGENT_DASH_SIM_ROOT        workspaces for newsroom.py (default ~/newsroom-sim)
   AGENT_DASH_STATE_DIR       where the server records that it is running and how it last stopped
                              (default ~/.agent-dashboard)
+  AGENT_DASH_CHECKS          a check log to browse: YYYY-MM.jsonl month files, optional CHANGELOG.md and
+                             digest/YYYY-MM-DD.md (default ~/Agent_Scans/checks; a missing folder turns it off)
 """
 import os
 from pathlib import Path
@@ -36,3 +38,4 @@ FEED_DIR = _dir("AGENT_DASH_FEED_DIR", HOME / ".agent-dashboard" / "feeds")
 SHARED_DIR = _dir("AGENT_DASH_SHARED_DIR", None)
 SIM_ROOT = _dir("AGENT_DASH_SIM_ROOT", HOME / "newsroom-sim")
 STATE_DIR = _dir("AGENT_DASH_STATE_DIR", HOME / ".agent-dashboard")
+CHECKS_DIR = _dir("AGENT_DASH_CHECKS", HOME / "Agent_Scans" / "checks")
