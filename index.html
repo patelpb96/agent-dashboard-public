@@ -410,7 +410,8 @@
   /* ---- Check-log browser: a window over the check log, floating on the plane (checklog-panel.js) ---- */
   #checklog-panel { --cl-major: var(--jev-red); --cl-small: var(--working); --cl-quiet: var(--muted);
                     position: absolute; top: 10px; left: 350px; display: flex; flex-direction: column; min-height: 0;
-                    background: var(--drawer); border: 1px solid var(--line); color: var(--ink); font-size: 13px; line-height: 1.45; }
+                    background: var(--drawer); border: 1px solid var(--line); color: var(--ink); font-size: 13px; line-height: 1.45;
+                    isolation: isolate; }   /* its sticky and z-indexed parts stay inside the window, under other plane windows */
   #checklog-panel[hidden] { display: none; }
   #checklog-panel * { border-radius: 0; }
   #checklog-panel button { font-size: 13px; padding: 2px 8px; }
@@ -442,13 +443,12 @@
                              border: 1px solid var(--line); border-left: 3px solid var(--cl-stripe, var(--line)); background: none; }
   #checklog-panel .cl-cell[aria-pressed="true"] { background: var(--chip); outline: 1px solid var(--accent); outline-offset: -1px; }
   .cl-cell.cl-dim { opacity: .6; }
-  .cl-cell-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-  .cl-cell-k { font-size: 12px; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  .cl-cell-n { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cl-cell-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
+  .cl-cell-k { flex: 0 1 auto; font-size: 12px; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .cl-cell-n { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cl-cell-badge { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; font-size: 12px; font-variant-numeric: tabular-nums; }
   .cl-cell-state { display: flex; align-items: center; gap: 6px; font-size: 12px; height: 18px; white-space: nowrap; overflow: hidden; }
-  .cl-cell-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .cl-spark { display: block; flex: none; }
-  .cl-cell-line .cl-badge { white-space: nowrap; line-height: 16px; }
+  .cl-spark { display: block; width: 100%; max-width: 96px; height: 18px; }
   .cl-spark .cl-sev-0 { fill: var(--cl-quiet); fill-opacity: .6; }
   .cl-spark .cl-sev-1 { fill: var(--cl-small); }
   .cl-spark .cl-sev-2 { fill: var(--cl-major); }
@@ -493,13 +493,14 @@
   .cl-key-1 { opacity: .18; } .cl-key-2 { opacity: .36; } .cl-key-3 { opacity: .56; } .cl-key-4 { opacity: .78; } .cl-key-5 { opacity: 1; }
   .cl-readout { font-size: 12px; color: var(--muted); }
   .cl-readout-line { font-size: 12px; color: var(--muted); min-height: 1.45em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cl-readout-line.cl-readout-wrap { white-space: normal; min-height: 2.9em; }
   .cl-dash { display: inline-block; width: 9px; height: 3px; background: var(--cl-small); vertical-align: middle; }
   .cl-list-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
                   min-height: 26px; font-size: 12px; color: var(--muted); background: var(--drawer); }
   #checklog-panel .cl-new { font-size: 12px; padding: 0 6px; margin-left: auto; border-color: var(--accent); }
   .cl-busy .cl-items { opacity: .6; }
   .cl-error { color: var(--ink); }
-  .cl-day { position: sticky; top: 26px; z-index: 1; padding: 4px 0 2px; font-size: 12px; text-transform: uppercase;
+  .cl-day { position: sticky; top: var(--cl-head-h, 26px); z-index: 1; padding: 4px 0 2px; font-size: 12px; text-transform: uppercase;
             letter-spacing: .04em; color: var(--muted); background: var(--drawer); border-bottom: 1px solid var(--line); }
   .cl-row { display: grid; grid-template-columns: 44px 56px minmax(0, 1fr) auto; gap: 6px; align-items: center; min-height: 26px;
             padding: 0 2px; cursor: pointer; }

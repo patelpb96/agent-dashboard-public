@@ -70,7 +70,21 @@
     if (isObj(day) && DAY.test(own(day, "from")) && DAY.test(own(day, "to"))) return { since: day.from, until: day.to };
     return { since: RANGES.includes(own(v, "range")) ? v.range : "24h", until: "" };
   }
-  const QUERY_ORDER = ["since", "until", "kind", "major", "grep", "bucket", "limit", "before", "day"];
+  // Whether the list must be fetched again after a view change: its window (pick included) or a filter changed.
+  function listNeedsFetch(before, after) {
+    const a = isObj(before) ? before : {}, b = isObj(after) ? after : {};
+    if (JSON.stringify(windowOf(a, true)) !== JSON.stringify(windowOf(b, true))) return true;
+    return ["kind", "major", "grep"].some(k => a[k] !== b[k]);
+  }
+  // A summary with no kinds (nothing matched) keeps the previous cells at zero, so the strip does not jump.
+  function keepCells(fresh, old) {
+    if (!isObj(fresh) || !Array.isArray(fresh.kinds) || fresh.kinds.length || !isObj(old) || !Array.isArray(old.kinds)) return fresh;
+    const kinds = old.kinds.map(k => ({ ...k, n: 0, majors: 0, smalls: 0, majorRows: 0, last: null,
+      spark: k.spark.map(() => 0), sev: k.sev.map(() => 0) }));
+    const states = fresh.states || (old.states ? { n: 0, byClass: new Map(), last: null } : null);
+    return { ...fresh, kinds, states };
+  }
+  const QUERY_ORDER =["since", "until", "kind", "major", "grep", "bucket", "limit", "before", "day"];
   function queryString(params) {
     const parts = [];
     for (const key of QUERY_ORDER) {
@@ -298,7 +312,15 @@
     if (auto && cam && x + size > numOr(cam.left, Infinity) - 8) y = numOr(cam.bottom, 0) + 8;
     const availH = Math.max(MIN_H, H - y - BOTTOM);
     const h = gh === null ? null : clamp(gh, MIN_H, availH);
-    const maxH = gh === null ? Math.min(availH, Math.max(360, Math.round(0.62 * H))) : availH;
+    let maxH = gh === null ? Math.min(availH, Math.max(360, Math.round(0.62 * H))) : availH;
+    // An automatic height stops above a bottom window (Closed, Ships) it would overlap, when there is room.
+    if (gh === null) {
+      for (const f of Array.isArray(b.floors) ? b.floors : []) {
+        if (!isObj(f) || !(numOr(f.left, Infinity) < x + size && numOr(f.right, -Infinity) > x)) continue;
+        const room = numOr(f.top, Infinity) - 8 - y;
+        if (room >= MIN_H && room < maxH) maxH = room;
+      }
+    }
     return { x, y, w, h, maxH };
   }
 
@@ -378,7 +400,7 @@
   }
 
   const api = { RANGES, METRICS, BUCKETS, CLASSES, CLASS_WORDS, CLASS_SHORT, clip, defaultPrefs, normalizePrefs,
-    parsePrefs, serializePrefs, windowOf, queryString, minuteOf, tsOf, dayOf, addDays, fmtClock, fmtDay, fmtWhen,
+    parsePrefs, serializePrefs, windowOf, listNeedsFetch, keepCells, queryString, minuteOf, tsOf, dayOf, addDays, fmtClock, fmtDay, fmtWhen,
     fmtSpan, fmtDays, severity, classIndex, classWord, foldKey, foldRuns, groupDays, mergeRows, countNew, barLayout,
     heatStep, axisTicks, bandRuns, pickCovers, agentTokens, splitByTokens, placePanel, cleanList, cleanSeries,
     cleanDays, cleanNotes };

@@ -6,6 +6,7 @@
 // name, a selector or an object key (kinds live in arrays and Maps).
 (function () {
   const C = window.CheckLog;
+  if (!C) return;
   const SVG = "http://www.w3.org/2000/svg";
   const PREFS_KEY = "agent-dashboard-checklog";
   const REFRESH_MS = 60000, PROBE_MS = 300000, DAYS_MS = 300000, TYPE_MS = 350;
@@ -32,6 +33,7 @@
   const openRows = new Set(), openRuns = new Set();
   let notesLoaded = false, digestDay = null;
   let pickAnchor = null, dayAnchor = null, redrawTimer = null;
+  let badGrep = null, scrollToList = false, watching = false;
 
   // ---- small DOM helpers (text only)
   function el(tag, cls, text) {
@@ -108,11 +110,17 @@
     if (r.status !== 200) { offline = enabled; return false; }
     const clean = C.cleanList(r.body);
     offline = false;
-    if (!clean.enabled) return false;
+    if (!clean.enabled) { if (enabled) disable(); return false; }
     data.status = clean;
     return true;
   }
   async function fetchList(older) {
+    const key = listKey();
+    if (!older) {
+      // A new first page makes a pending "Load older" meaningless.
+      const o = pending.get("older");
+      if (o) { o.ctrl.abort(); pending.delete("older"); }
+    }
     const win = C.windowOf(view, true);
     const params = { ...win, ...filterParams(), limit: 200, before: older ? listNext : "" };
     listBusy = true;
@@ -121,17 +129,19 @@
     const wantSummary = !older && view.pick;
     if (wantSummary) tasks.push(request("summary", "/api/checks?" + C.queryString({ ...C.windowOf(view, false), ...filterParams(), limit: 0 })));
     const [r, s] = await Promise.all(tasks);
-    if (r.stale) return;
+    if (r.stale || (older && key !== listKey())) return;
     listBusy = false;
     if (r.status === 400 && r.body && r.body.error === "stale cursor" && older) { listRows = []; return fetchList(false); }
     if (r.status === 400 && r.body && typeof r.body.error === "string") {
       listError = r.body.error === "bad pattern" ? "bad pattern" : "bad request";
+      badGrep = r.body.error === "bad pattern" ? view.grep : null;
       update("list"); update("view");
       return;
     }
     if (r.status !== 200) { offline = true; update("status"); update("list"); return; }
     offline = false;
     listError = "";
+    badGrep = null;
     const clean = C.cleanList(r.body);
     if (!clean.enabled) return;
     if (older) {
@@ -139,14 +149,25 @@
       listMore = clean.more; listNext = clean.next;
     } else {
       applyFresh(clean);
-      if (!view.pick) data.summary = clean;
-      else if (s && !s.stale && s.status === 200) { const cs = C.cleanList(s.body); if (cs.enabled) data.summary = cs; }
+      if (!view.pick) data.summary = C.keepCells(clean, data.summary);
+      else if (s && !s.stale && s.status === 200) { const cs = C.cleanList(s.body); if (cs.enabled) data.summary = C.keepCells(cs, data.summary); }
     }
     update("list"); update("view");
+    if (!older && scrollToList && scroll) {
+      // A pick made in the graphs: bring the list into sight when it is below the fold.
+      scrollToList = false;
+      const top = listTop();
+      if (top > scroll.scrollTop + scroll.clientHeight - 60) scroll.scrollTop = top;
+    }
+  }
+  // Where the list starts inside the scrolling area (graphs and notes sit above it).
+  function listTop() {
+    if (!scroll || !listSection.el) return 0;
+    return Math.max(0, Math.round(listSection.el.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop));
   }
   // A refreshed first page: in place when the list is at the top, otherwise held behind the "new" button.
   function applyFresh(clean, force) {
-    const atTop = !scroll || scroll.scrollTop < 4;
+    const atTop = !scroll || scroll.scrollTop <= listTop() + 4;
     const sameView = data.list && data.list.key === listKey();
     clean.key = listKey();
     if (sameView && !force && !atTop && listRows.length && C.countNew(clean.rows, listRows[0].id) > 0) {
@@ -185,14 +206,16 @@
   }
 
   async function refresh(force) {
-    if (!panel || (!force && document.hidden)) return;
+    if (!panel || !enabled || (!force && document.hidden)) return;
     lastRefresh = Date.now();
     const ok = await fetchStatus();
     if (ok === false && !enabled) return;
     update("status");
     if (!prefs.open) return;
-    const jobs = [fetchList(false)];
-    if (prefs.graphs) jobs.push(fetchSeries(), fetchDays(false));
+    const refused = !!view.grep && view.grep === badGrep;
+    const jobs = refused ? [] : [fetchList(false)];
+    if (prefs.graphs) { if (!refused) jobs.push(fetchSeries()); jobs.push(fetchDays(false)); }
+    if (force && notesLoaded) jobs.push(fetchNotes());
     await Promise.all(jobs);
   }
 
@@ -256,7 +279,15 @@
       const a = camEl.getBoundingClientRect(), w = wrap.getBoundingClientRect();
       if (a.width) cam = { left: a.left - w.left, bottom: a.bottom - w.top };
     }
-    return { W, H, narrow, collapsed: !prefs.open, chipW: prefs.open ? 230 : bar.scrollWidth + 2, cam,
+    const floors = [];
+    const w = wrap.getBoundingClientRect();
+    for (const id of ["closed-panel", "ships-panel"]) {
+      const f = document.getElementById(id);
+      if (!f || f.hidden) continue;
+      const a = f.getBoundingClientRect();
+      if (a.width && a.height) floors.push({ left: a.left - w.left, right: a.right - w.left, top: a.top - w.top });
+    }
+    return { W, H, narrow, collapsed: !prefs.open, chipW: prefs.open ? 230 : bar.scrollWidth + 2, cam, floors,
       flowW: flowEl && !flowEl.hidden ? flowEl.offsetWidth : 0 };
   }
   function place() {
@@ -278,34 +309,44 @@
 
   let dragMoved = false;
   function initDrag(toggle) {
+    // Before the 4 px threshold the pointer is not captured (so a click still reaches the toggle); the move and up
+    // listeners sit on the window, so leaving the bar or releasing elsewhere always ends the gesture. Past the
+    // threshold the bar captures the pointer.
     let start = null;
-    bar.addEventListener("pointerdown", e => {
-      if (e.button !== 0 || (e.target.closest("button") && e.target.closest("button") !== toggle)) return;
-      if (window.matchMedia && window.matchMedia("(max-width: 720px)").matches) return;
-      const p = C.placePanel(prefs.geo, measureBox());
-      if (!p) return;
-      start = { px: e.clientX, py: e.clientY, x: p.x, y: p.y, id: e.pointerId };
-      dragMoved = false;
-    });
-    bar.addEventListener("pointermove", e => {
+    const move = e => {
       if (!start || e.pointerId !== start.id) return;
+      if ((e.buttons & 1) === 0) { end(e); return; }
       const dx = e.clientX - start.px, dy = e.clientY - start.py;
       if (!dragMoved && Math.hypot(dx, dy) <= 4) return;
       if (!dragMoved) { dragMoved = true; try { bar.setPointerCapture(e.pointerId); } catch (err) { /* gone */ } }
       prefs.geo.x = Math.max(0, Math.round(start.x + dx));
       prefs.geo.y = Math.max(0, Math.round(start.y + dy));
       place();
-    });
+    };
     const end = e => {
       if (!start || e.pointerId !== start.id) return;
       start = null;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      try { if (bar.hasPointerCapture(e.pointerId)) bar.releasePointerCapture(e.pointerId); } catch (err) { /* gone */ }
       if (dragMoved) {
         savePrefs();
         setTimeout(() => { dragMoved = false; }, 0);
       }
     };
-    bar.addEventListener("pointerup", end);
-    bar.addEventListener("pointercancel", end);
+    bar.addEventListener("pointerdown", e => {
+      if (e.button !== 0 || (e.target.closest("button") && e.target.closest("button") !== toggle)) return;
+      if (window.matchMedia && window.matchMedia("(max-width: 720px)").matches) return;
+      const p = C.placePanel(prefs.geo, measureBox());
+      if (!p) return;
+      if (start) end({ pointerId: start.id });
+      start = { px: e.clientX, py: e.clientY, x: p.x, y: p.y, id: e.pointerId };
+      dragMoved = false;
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", end);
+      window.addEventListener("pointercancel", end);
+    });
     bar.addEventListener("dblclick", e => {
       if (e.target.closest("button")) return;
       prefs.geo = { x: null, y: null, w: null, h: null };
@@ -327,16 +368,17 @@
     });
     grip.addEventListener("pointermove", e => {
       if (!start || e.pointerId !== start.id) return;
+      if ((e.buttons & 1) === 0) { end(e); return; }
       prefs.geo.w = Math.round(Math.max(360, start.w + e.clientX - start.px));
       prefs.geo.h = Math.round(Math.max(160, start.h + e.clientY - start.py));
       place();
       scheduleRedraw();
     });
-    const end = e => {
+    function end(e) {
       if (!start || e.pointerId !== start.id) return;
       start = null;
       savePrefs();
-    };
+    }
     grip.addEventListener("pointerup", end);
     grip.addEventListener("pointercancel", end);
   }
@@ -352,14 +394,11 @@
       if ("range" in patch || "day" in patch || "bucket" in patch) { view.pick = null; pickAnchor = null; }
       if ("range" in patch) view.day = null;
       savePrefs();
-      const scoped = ["range", "day", "kind", "major", "grep"].some(k => k in patch && patch[k] !== before[k]);
-      if (scoped) {
-        fetchList(false);
-        if (prefs.graphs) fetchSeries();
-      } else if ("pick" in patch) {
-        fetchList(false);
-      }
-      if ("bucket" in patch && prefs.graphs) fetchSeries();
+      if (view.pick && JSON.stringify(view.pick) !== JSON.stringify(before.pick)) scrollToList = true;
+      if (C.listNeedsFetch(before, view)) fetchList(false);
+      const seriesChanged = ["range", "day", "kind", "major", "grep", "bucket"]
+        .some(k => JSON.stringify(before[k]) !== JSON.stringify(view[k]));
+      if (seriesChanged && prefs.graphs) fetchSeries();
       if ("fold" in patch) update("list");
       if ("metric" in patch) { update("series"); update("days"); }
       update("view");
@@ -395,7 +434,7 @@
     }
     if (offline) { status.textContent = "offline"; return; }
     if (!newest) { status.textContent = "no checks in 24h"; return; }
-    const text = `${C.fmtWhen(newest, st.now)} · ${st.majorRows} major in 24h`;
+    const text = `${C.fmtWhen(newest, st.now)} · ${st.majorRows} with major in 24h`;
     if (st.majorRows > 0) {
       const b = button("cl-alert", null, () => {
         if (!prefs.open) setOpen(true);
@@ -427,10 +466,13 @@
         stripe(cell, k.kind);
         const top = el("span", "cl-cell-top");
         top.append(el("span", "cl-cell-k", k.kind), el("span", "cl-cell-n", k.n));
-        const line = el("span", "cl-cell-line");
-        line.append(sparkline(k));
-        if (k.majorRows > 0) line.append(el("span", "cl-badge cl-badge-major", `${k.majorRows} major`));
-        cell.append(top, line);
+        if (k.majorRows > 0) {
+          const badge = el("span", "cl-cell-badge");
+          badge.title = `${k.majorRows} ${k.majorRows === 1 ? "check" : "checks"} with a major finding`;
+          badge.append(square("cl-sev-2"), document.createTextNode(String(k.majorRows)));
+          top.append(badge);
+        }
+        cell.append(top, sparkline(k));
         host.append(cell);
       }
       if (s.states) {
@@ -452,7 +494,7 @@
     },
   };
   function sparkline(k) {
-    const s = svg("svg", { width: 96, height: 18, viewBox: "0 0 96 18", "aria-hidden": "true" }, "cl-spark");
+    const s = svg("svg", { viewBox: "0 0 96 18", preserveAspectRatio: "none", "aria-hidden": "true" }, "cl-spark");
     const max = Math.max(1, ...k.spark);
     k.spark.forEach((n, i) => {
       if (!n) return;
@@ -541,7 +583,7 @@
       for (const b of this.metric.children) b.setAttribute("aria-pressed", String(b.dataset.v === view.metric));
       for (const b of this.bucket.children) b.setAttribute("aria-pressed", String(b.dataset.v === view.bucket));
       this.body.hidden = !open;
-      if (!open) { this.body.replaceChildren(); this.hosts = null; return; }
+      if (!open) { this.body.replaceChildren(); this.hosts = null; for (const ch of CHARTS) ch.active = -1; return; }
       if (!this.hosts) {
         this.hosts = new Map(CHARTS.map(ch => [ch.id, el("div", "cl-chart")]));
         this.body.replaceChildren(...this.hosts.values());
@@ -549,7 +591,11 @@
       for (const ch of CHARTS) {
         const d = data[ch.needs];
         const host = this.hosts.get(ch.id);
-        if (!d) { host.replaceChildren(el("div", "cl-muted", "loading…")); continue; }
+        if (!d) { host.replaceChildren(el("div", "cl-muted", "loading…")); host.clSig = ""; continue; }
+        const sig = JSON.stringify([d, view.metric, view.kind, view.pick, view.day, view.range, view.grep, view.major,
+          today(), host.clientWidth]);
+        if (host.clSig === sig) continue;
+        host.clSig = sig;
         ch.draw(host, d, ctx);
       }
     },
@@ -573,13 +619,23 @@
       const host = this.el;
       host.classList.toggle("cl-busy", listBusy || !!listError);
       this.drawHead();
-      if (what === "view" && !("_dirty" in this)) return;
       const l = data.list;
-      if (!l) { this.items.replaceChildren(el("div", "cl-muted", "loading…")); this.foot.replaceChildren(); return; }
+      if (!l) { this.items.replaceChildren(el("div", "cl-muted", "loading…")); this.foot.replaceChildren(); this.sig = ""; return; }
       if (listBusy && what === "list" && this.drawnKey === listKey() + view.fold) return;
+      const sig = JSON.stringify([listKey(), view.fold, listRows.map(r => r.id), l.days, listMore && !!listNext, today()]);
+      if (sig === this.sig) return;
+      this.sig = sig;
+      const focused = document.activeElement && this.items.contains(document.activeElement)
+        ? document.activeElement.closest(".cl-row") : null;
+      const focusId = focused ? focused.dataset.id : null;
       this.drawItems(l);
+      if (focusId) for (const row of this.items.querySelectorAll(".cl-row")) if (row.dataset.id === focusId) { row.focus({ preventScroll: true }); break; }
     },
     drawHead() {
+      this.drawHeadParts();
+      if (scroll) scroll.style.setProperty("--cl-head-h", this.head.offsetHeight + "px");
+    },
+    drawHeadParts() {
       const l = data.list;
       this.head.replaceChildren();
       if (listError) { this.head.append(el("span", "cl-error", listError)); return; }
@@ -587,7 +643,7 @@
       if (l.grep === "slow") {
         this.head.append(el("span", "cl-error", "search timed out: narrow the range or simplify the pattern"));
       } else {
-        this.head.append(el("span", null, `${l.total} checks · ${l.majors} majors · ${l.smalls} smalls`));
+        this.head.append(el("span", null, `${l.total} checks · ${l.majors} major findings · ${l.smalls} small findings`));
       }
       if (view.pick) {
         const chip = el("span", "cl-chip");
@@ -599,8 +655,8 @@
         const n = C.countNew(freshWaiting.rows, listRows.length ? listRows[0].id : null);
         this.head.append(button("cl-new", `${n} new ↑`, () => {
           applyFresh(freshWaiting, true);
-          scroll.scrollTop = 0;
           update("list");
+          scroll.scrollTop = listTop();
         }));
       }
     },
@@ -613,7 +669,7 @@
         const d = days.get(g.day);
         const n = d ? d.n : g.entries.reduce((a, e) => a + e.rows.length, 0);
         let text = `${C.fmtDay(g.day, today())} · ${n} checks`;
-        if (d && d.majors) text += ` · ${d.majors} major`;
+        if (d && d.majors) text += ` · ${d.majors} major findings`;
         frag.append(el("div", "cl-day", text));
         for (const e of g.entries) frag.append(e.rows.length > 1 ? runItem(e) : checkItem(e.rows[0]));
       }
@@ -624,10 +680,10 @@
       else this.foot.append(el("div", "cl-muted", "start of range"));
     },
   };
-  listSection._dirty = true;
 
   function rowGrid(r, extra) {
     const line = el("div", "cl-row");
+    line.dataset.id = String(r.id);
     line.setAttribute("role", "button");
     line.tabIndex = 0;
     const kind = el("span", "cl-kind", r.kind);
@@ -661,7 +717,9 @@
     const isOpen = openRows.has(r.id);
     toggler(line, isOpen, () => {
       if (openRows.has(r.id)) openRows.delete(r.id); else openRows.add(r.id);
-      box.replaceWith(checkItem(r));
+      const next = checkItem(r);
+      box.replaceWith(next);
+      next.firstChild.focus({ preventScroll: true });
     });
     box.append(line);
     if (isOpen) box.append(linesBlock(r));
@@ -674,7 +732,9 @@
     const isOpen = rows.some(r => openRuns.has(r.id));
     toggler(line, isOpen, () => {
       if (isOpen) rows.forEach(r => openRuns.delete(r.id)); else rows.forEach(r => openRuns.add(r.id));
-      box.replaceWith(runItem(e));
+      const next = runItem(e);
+      box.replaceWith(next);
+      next.firstChild.focus({ preventScroll: true });
     });
     box.append(line);
     if (isOpen) {
@@ -768,14 +828,16 @@
 
   // ---- charts
   const timeline = {
-    id: "timeline", needs: "series",
+    id: "timeline", needs: "series", active: -1,
     draw(host, s) {
+      const hadFocus = host.contains(document.activeElement), keep = hadFocus ? this.active : -1;
+      this.active = -1;
       host.replaceChildren();
       const width = Math.floor(host.clientWidth || (scroll ? scroll.clientWidth - 24 : 0));
-      const count = s.bucket.count;
+      const count = s.bucket.count, cols = count;
       const readout = el("div", "cl-readout");
       readout.setAttribute("role", "status");
-      const r1 = el("div", "cl-readout-line"), r2 = el("div", "cl-readout-line");
+      const r1 = el("div", "cl-readout-line cl-readout-wrap"), r2 = el("div", "cl-readout-line");
       readout.append(r1, r2);
       if (!count || width < 120 || !s.kinds.length) {
         host.append(el("div", "cl-muted", "No checks in this range."));
@@ -892,9 +954,8 @@
         pickAnchor = a;
         ctx.set({ pick: { since: C.tsOf(a), until: C.tsOf(a + size) } });
       };
-      let active = -1;
       g.addEventListener("pointermove", e => { const i = colAt(e); if (i < 0) clear(); else describe(i); });
-      g.addEventListener("pointerleave", () => { if (active >= 0) describe(active); else clear(); });
+      g.addEventListener("pointerleave", () => { if (this.active >= 0) describe(this.active); else clear(); });
       g.addEventListener("click", e => pickCol(colAt(e), e.shiftKey));
       const box = el("div", "cl-chart-box");
       box.tabIndex = 0;
@@ -902,25 +963,31 @@
       box.setAttribute("aria-label", `Timeline: ${METRIC_WORD.get(view.metric).toLowerCase()} per ${unit} for each kind, and states. Left and Right move, Enter picks, Escape clears.`);
       box.addEventListener("keydown", e => {
         const moves = { ArrowLeft: -1, ArrowRight: 1 };
-        if (e.key in moves) active = Math.min(count - 1, Math.max(0, (active < 0 ? count : active) + moves[e.key]));
-        else if (e.key === "Home") active = 0;
-        else if (e.key === "End") active = count - 1;
-        else if ((e.key === "Enter" || e.key === " ") && active >= 0) { e.preventDefault(); pickCol(active, e.shiftKey); return; }
+        if (e.key in moves) this.active = Math.min(count - 1, Math.max(0, (this.active < 0 ? count : this.active) + moves[e.key]));
+        else if (e.key === "Home") this.active = 0;
+        else if (e.key === "End") this.active = count - 1;
+        else if ((e.key === "Enter" || e.key === " ") && this.active >= 0) { e.preventDefault(); pickCol(this.active, e.shiftKey); return; }
         else if (e.key === "Escape") { if (view.pick) { e.stopPropagation(); ctx.set({ pick: null }); } return; }
         else return;
         e.preventDefault();
-        describe(active);
+        describe(this.active);
       });
-      box.addEventListener("blur", () => { active = -1; clear(); });
+      box.addEventListener("blur", () => { if (box.isConnected) { this.active = -1; clear(); } });
       box.append(g);
       host.append(box, readout);
       idle();
+      if (hadFocus) {
+        box.focus({ preventScroll: true });
+        if (keep >= 0 && keep < cols) { this.active = keep; describe(keep); }
+      }
     },
   };
 
   const dayStrip = {
-    id: "dayStrip", needs: "days",
+    id: "dayStrip", needs: "days", active: -1,
     draw(host, d) {
+      const hadFocus = host.contains(document.activeElement), keep = hadFocus ? this.active : -1;
+      this.active = -1;
       host.replaceChildren();
       const width = Math.floor(host.clientWidth || (scroll ? scroll.clientWidth - 24 : 0));
       if (!d.first || !d.last || width < 60) return;
@@ -929,7 +996,7 @@
       const byDay = new Map(d.days.map(x => [x.day, x]));
       const step = Math.min(24, Math.max(4, Math.floor(width / Math.max(1, all.length))));
       const fit = Math.max(1, Math.floor(width / step));
-      const shown = all.slice(-fit);
+      const shown = all.slice(-fit), cols = shown.length;
       const ki = view.kind && view.kind !== "ds" ? d.kinds.indexOf(view.kind) : -1;
       const key = METRIC_KEY.get(view.metric) || "n";
       const valueOf = x => (x ? (ki >= 0 ? x[key][ki] : x[key].reduce((a, b) => a + b, 0)) : 0);
@@ -1004,9 +1071,8 @@
         dayAnchor = day;
         ctx.set({ day: { from: day, to: day } });
       };
-      let active = -1;
       g.addEventListener("pointermove", e => { const i = colAt(e); if (i < 0) clear(); else describe(i); });
-      g.addEventListener("pointerleave", () => { if (active >= 0) describe(active); else clear(); });
+      g.addEventListener("pointerleave", () => { if (this.active >= 0) describe(this.active); else clear(); });
       g.addEventListener("click", e => pickDay(colAt(e), e.shiftKey));
       const box = el("div", "cl-chart-box");
       box.tabIndex = 0;
@@ -1014,22 +1080,26 @@
       box.setAttribute("aria-label", "Days: one cell per day, newest at the right. Left and Right move, Enter opens a day.");
       box.addEventListener("keydown", e => {
         const moves = { ArrowLeft: -1, ArrowRight: 1 };
-        if (e.key in moves) active = Math.min(shown.length - 1, Math.max(0, (active < 0 ? shown.length : active) + moves[e.key]));
-        else if (e.key === "Home") active = 0;
-        else if (e.key === "End") active = shown.length - 1;
-        else if ((e.key === "Enter" || e.key === " ") && active >= 0) { e.preventDefault(); pickDay(active, e.shiftKey); return; }
+        if (e.key in moves) this.active = Math.min(shown.length - 1, Math.max(0, (this.active < 0 ? shown.length : this.active) + moves[e.key]));
+        else if (e.key === "Home") this.active = 0;
+        else if (e.key === "End") this.active = shown.length - 1;
+        else if ((e.key === "Enter" || e.key === " ") && this.active >= 0) { e.preventDefault(); pickDay(this.active, e.shiftKey); return; }
         else return;
         e.preventDefault();
-        describe(active);
+        describe(this.active);
       });
-      box.addEventListener("blur", () => { active = -1; clear(); });
+      box.addEventListener("blur", () => { if (box.isConnected) { this.active = -1; clear(); } });
       box.append(g);
       host.append(box, readout);
       idle();
+      if (hadFocus) {
+        box.focus({ preventScroll: true });
+        if (keep >= 0 && keep < cols) { this.active = keep; describe(keep); }
+      }
     },
   };
 
-  const SECTIONS = [summarySection, filterSection, graphsSection, listSection, notesSection];
+  const SECTIONS = [summarySection, filterSection, graphsSection, notesSection, listSection];
   const CHARTS = [timeline, dayStrip];
 
   // ---- start
@@ -1042,14 +1112,29 @@
     update("view");
     place();
     if (prefs.open) setOpen(true);
+    clearInterval(refreshTimer);
     refreshTimer = setInterval(() => { if (!document.hidden) refresh(false); }, REFRESH_MS);
+    if (watching) return;
+    watching = true;
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && Date.now() - lastRefresh > REFRESH_MS) refresh(false);
+      if (enabled && !document.hidden && Date.now() - lastRefresh > REFRESH_MS) refresh(false);
     });
     if (window.ResizeObserver) new ResizeObserver(scheduleRedraw).observe(wrap);
     else window.addEventListener("resize", scheduleRedraw);
     const flow = document.getElementById("flow-panel");
     if (flow) new MutationObserver(scheduleRedraw).observe(flow, { attributes: true, attributeFilter: ["hidden"] });
+  }
+  // The server turned the check log off (its folder went away): hide, stop refreshing, go back to probing.
+  function disable() {
+    enabled = false;
+    panel.hidden = true;
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+    startProbing();
+  }
+  function startProbing() {
+    clearInterval(probeTimer);
+    probeTimer = setInterval(() => { if (!enabled && !document.hidden) probe(); }, PROBE_MS);
   }
   async function probe() {
     try {
@@ -1067,7 +1152,7 @@
       loadPrefs();
       build();
       probe();
-      probeTimer = setInterval(() => { if (!enabled && !document.hidden) probe(); }, PROBE_MS);
+      startProbing();
     },
     async _refresh() {
       if (!enabled) { await probe(); }

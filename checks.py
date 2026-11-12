@@ -71,8 +71,9 @@ REL_RE = re.compile(r"(\d{1,5})([hd])")
 CURSOR_RE = re.compile(r"(\d{4}-\d{2}):(\d{1,12})")
 ENTRY_RE = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2})", re.M)
 # Control characters, line and paragraph separators, and bidirectional controls.
-_UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f؜‎‏  ‪-‮⁦-⁩]")
+_UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 EPOCH = datetime(1970, 1, 1)
+YEAR_MIN, YEAR_MAX = 2000, 2100
 BUCKET_NAMES = {"10m": 10, "30m": 30, "1h": 60, "6h": 360, "1d": 1440}
 
 _FILLER = {"still", "it's", "its", "it", "is", "now", "again", "currently", "just"}
@@ -187,7 +188,9 @@ def grep_texts(pattern, texts):
     if not sys.executable:
         return None, "off"
     payload = "".join(json.dumps(t) + "\n" for t in [pattern, *texts]).encode("utf-8")
-    with _GREP_LOCK:
+    if not _GREP_LOCK.acquire(timeout=GREP_TIMEOUT_S):
+        return None, "slow"                    # searches do not queue without limit
+    try:
         try:
             out = subprocess.run([sys.executable, "-I", "-S", "-c", _GREP_CHILD], input=payload, capture_output=True,
                                  timeout=GREP_TIMEOUT_S, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -195,6 +198,8 @@ def grep_texts(pattern, texts):
             return None, "slow"
         except (OSError, ValueError):
             return None, "off"
+    finally:
+        _GREP_LOCK.release()
     if out.returncode == 2:
         return None, "bad"
     if out.returncode != 0:
@@ -220,7 +225,7 @@ def _parse_row(obj, stem, off):
         when = datetime(y, mo, d, hh, mi, ss)
     except ValueError:
         return None
-    if not 2000 <= y <= 2100:
+    if not YEAR_MIN <= y <= YEAR_MAX:
         return None
     kind = obj.get("kind")
     kind = kind.lower() if isinstance(kind, str) else None
@@ -230,11 +235,12 @@ def _parse_row(obj, stem, off):
     lines, cut = [], 0
     if isinstance(raw, list):
         for item in raw:
-            text = clean(item, LINE_CHARS_MAX)
-            if text is None or len(lines) >= ROW_LINES_MAX:
-                cut += 1
+            if not isinstance(item, str):
+                continue                       # not text: dropped, as the tool would fail on it
+            if len(lines) >= ROW_LINES_MAX:
+                cut += 1                       # only what the cap removed counts as cut
             else:
-                lines.append(text)
+                lines.append(clean(item, LINE_CHARS_MAX) or "")   # a blank line stays, as an empty string
     state = clean(obj.get("state"), STATE_MAX)
     return Row(minute_of(when.replace(second=0)), stem, off, when.strftime("%Y-%m-%dT%H:%M"), kind,
                clean(obj.get("tally"), TALLY_MAX) or "", _count(obj.get("major")), _count(obj.get("small")),
@@ -375,8 +381,8 @@ class Store:
         if root is None:
             return False
         for stem in (n[:7] for n in self._months(root)):
-            month = self._month(root, stem)
-            if month and month.rows:
+            totals = self._month_totals(root, stem)      # the totals cache is never evicted
+            if totals:
                 return True
         return False
 
@@ -688,9 +694,11 @@ def _params(route, query, marker, now):
             if not _TIME_RE.fullmatch(raw[name]):
                 raise _Bad((400, f"bad {name}"))
             try:
-                parse_when(raw[name], now, end=name == "until")
+                when = parse_when(raw[name], now, end=name == "until")
             except ValueError:
                 raise _Bad((400, f"bad {name}")) from None
+            if not YEAR_MIN <= when.year <= YEAR_MAX + 1:      # rows only exist in these years; keeps the maths in range
+                raise _Bad((400, f"bad {name}"))
             p[name] = raw[name]
     if "kind" in raw:
         if raw["kind"] != "ds" and not KIND_RE.fullmatch(raw["kind"]):

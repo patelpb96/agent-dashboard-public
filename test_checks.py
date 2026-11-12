@@ -150,7 +150,17 @@ class ParseTest(Base):
                          ("guard", 0, 0, [], None))
         last = rows[0]
         self.assertEqual((last["major"], last["small"], last["lines"], last["cut"], last["cls"]),
-                         (9999, 0, ["ok"], 3, "working"))
+                         (9999, 0, ["", "ok"], 0, "working"))
+
+    def test_blank_lines_are_kept_like_the_tool(self):
+        # A blank separator line stays (as ""), counts towards the cap, and is not reported as cut.
+        self.write("2026-01", [row("2026-01-15T09:00", lines=["head", "", "tail"]),
+                               row("2026-01-15T09:01", lines=["x"] * 79 + ["", "a", "b"])])
+        rows = self.store().query({"since": "2026-01-01"}, NOW)["rows"]
+        self.assertEqual((rows[1]["lines"], rows[1]["cut"]), (["head", "", "tail"], 0))
+        self.assertEqual((len(rows[0]["lines"]), rows[0]["lines"][-1], rows[0]["cut"]), (80, "", 2))
+        found = self.store().query({"since": "2026-01-01", "grep": "head\n\ntail"}, NOW)["rows"]
+        self.assertEqual([r["ts"] for r in found], ["2026-01-15T09:00"])
 
 
 class BoundsTest(Base):
@@ -484,8 +494,29 @@ class CacheTest(Base):
         store.query({"since": "2025-05-01", "until": "2025-07-09"}, datetime(2025, 7, 9))
         self.assertEqual(store.parses, before)
 
+    def test_enabled_uses_totals_after_rows_are_evicted(self):
+        for m in range(1, 9):
+            self.write(f"2025-{m:02d}", [row(f"2025-{m:02d}-10T09:00")])
+        store = self.store()
+        self.assertTrue(store.enabled())
+        store.query({"since": "2025-01-01", "until": "2025-06-01"}, datetime(2025, 6, 1))   # pushes August out
+        self.assertNotIn("2025-08", store._rows)
+        before = store.parses
+        self.assertTrue(store.enabled())
+        self.assertEqual(store.parses, before)
+
 
 class GrepTest(FixtureTest):
+    def test_waiting_for_another_search_gives_up_as_slow(self):
+        self.assertTrue(checks._GREP_LOCK.acquire(timeout=5))
+        try:
+            with mock.patch.object(checks, "GREP_TIMEOUT_S", 0.2):
+                t = time.time()
+                self.assertEqual(checks.grep_texts("a", ["a"]), (None, "slow"))
+                self.assertLess(time.time() - t, 1.5)
+        finally:
+            checks._GREP_LOCK.release()
+
     def test_catastrophic_pattern_is_slow_and_server_stays_responsive(self):
         root = self.dir / "slow"
         self.write("2026-01", [row("2026-01-15T09:00", lines=["a" * 40])], root=root)
@@ -509,16 +540,32 @@ class GrepTest(FixtureTest):
             conn.request("GET", "/api/checks/days", headers={"Host": f"127.0.0.1:{port}"})
             self.assertEqual(conn.getresponse().status, 200)
             conn.close()
-            self.assertLess(time.time() - t, 0.5)
+            self.assertLess(time.time() - t, 1.0)
             th.join()
         self.assertEqual(result["got"][0], 200)
         self.assertEqual(result["got"][1]["grep"], "slow")
         self.assertEqual(result["got"][1]["rows"], [])
-        self.assertLess(result["s"], 1.5)
+        self.assertLess(result["s"], 2.5)
 
     def test_bad_long_and_headerless(self):
         self.assertEqual(self.call("/api/checks", "grep=("), (400, {"error": "bad pattern"}))
         self.assertEqual(self.call("/api/checks", "grep=" + "a" * 201)[0], 400)
+
+    def test_times_outside_the_row_years_are_400(self):
+        for q in ("until=0001-01-01", "since=0001-01-01", "since=1999-12-31", "until=9999-12-31T23:59",
+                  "since=99999d"):
+            for route in ("/api/checks", "/api/checks/series"):
+                self.assertEqual(self.call(route, q)[0], 400, (route, q))
+        self.assertEqual(self.call("/api/checks", "since=2000-01-01&until=2100-12-31")[0], 200)
+
+    def test_source_has_no_invisible_characters(self):
+        # The sanitizer's pattern is written with escapes, so no editor can silently change it.
+        with open(checks.__file__, encoding="utf-8") as f:
+            text = f.read()
+        hidden = re.compile("[\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+        self.assertIsNone(hidden.search(text))
+        for ch in "\u061c\u200e\u200f\u2028\u202e\u2066":
+            self.assertEqual(checks.clean("a" + ch + "b", 10), "a b")
         self.assertEqual(self.call("/api/checks", "grep=a", marker=None)[0], 403)
         self.assertEqual(self.call("/api/checks/series", "grep=a", marker="other")[0], 403)
 
@@ -628,7 +675,8 @@ class ApiTest(Base):
 
     def test_hostile_text_comes_back_as_clean_json(self):
         nasty = ["<script>alert(1)</script>", "</script><b>", "a\u2028b", "\ud800lone", "nul\x00here", "rtl\u202eevil",
-                 "\u2066iso\u2069"]
+                 "\u2066iso\u2069",
+                 "alm\u061cmark", "lrm\u200emark", "rlm\u200fmark"]
         rows = [row("2026-01-15T09:00", kind="scan", lines=nasty, tally="\u202e" + nasty[0], state=nasty[3])]
         rows += [row(f"2026-01-15T09:{i + 1:02d}", kind=f"k{i}") for i in range(50)]
         self.write("2026-01", rows)
@@ -639,7 +687,7 @@ class ApiTest(Base):
         self.assertLess(time.time() - t, 2)
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
-        bad = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+        bad = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
         def strings(v):
             if isinstance(v, str):

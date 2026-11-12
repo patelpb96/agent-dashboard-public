@@ -218,3 +218,43 @@ test("cleaners keep only well-formed values", () => {
   assert.deepEqual(s.n, [[1, 0, 0]]);
   assert.deepEqual(s.state.cls, ["working", null, null]);
 });
+
+test("listNeedsFetch: a pick, the window or a filter changing refetches; metric, bucket and fold do not", () => {
+  const base = { range: "24h", day: null, pick: null, kind: "", major: false, grep: "", metric: "checks", bucket: "auto", fold: true };
+  const pick = { since: "2026-01-15T09:00", until: "2026-01-15T09:10" };
+  assert.equal(C.listNeedsFetch(base, { ...base, metric: "majors", bucket: "1h", fold: false }), false);
+  assert.equal(C.listNeedsFetch({ ...base, pick }, base), true);          // a pick cleared by a bucket change
+  assert.equal(C.listNeedsFetch(base, { ...base, pick }), true);
+  assert.equal(C.listNeedsFetch(base, { ...base, range: "7d" }), true);
+  assert.equal(C.listNeedsFetch(base, { ...base, kind: "scan" }), true);
+  assert.equal(C.listNeedsFetch(base, { ...base, grep: "x" }), true);
+  assert.equal(C.listNeedsFetch(base, { ...base }), false);              // the pressed preset again: nothing changed
+  assert.equal(C.listNeedsFetch(null, undefined), false);
+});
+
+test("keepCells: an empty summary keeps the previous cells at zero", () => {
+  const old = C.cleanList({ enabled: true, kinds: [{ kind: "scan", n: 4, majorRows: 1, spark: [1, 2], sev: [0, 2],
+    last: { ts: "2026-01-15T09:00", major: 1, small: 0 } }], states: { n: 2, byClass: { working: 2 } } });
+  const empty = C.cleanList({ enabled: true, kinds: [] });
+  const kept = C.keepCells(empty, old);
+  assert.deepEqual(kept.kinds.map(k => [k.kind, k.n, k.majorRows, k.last, k.spark, k.sev]), [["scan", 0, 0, null, [0, 0], [0, 0]]]);
+  assert.equal(kept.states.n, 0);
+  const full = C.cleanList({ enabled: true, kinds: [{ kind: "guard", n: 1 }] });
+  assert.equal(C.keepCells(full, old), full);
+  assert.equal(C.keepCells(empty, null), empty);
+});
+
+test("placePanel: an automatic height stops above Ships at 1024 x 768", () => {
+  const none = { x: null, y: null, w: null, h: null };
+  const ships = { left: 643, right: 1003, top: 340 };
+  const p = C.placePanel(none, { W: 1004, H: 520, collapsed: false, cam: { left: 546, bottom: 46 }, flowW: 0, floors: [ships] });
+  assert.equal(p.y, 54);
+  assert.equal(p.maxH, 340 - 8 - 54);
+  // No overlap sideways, not enough room, or a saved height: unchanged.
+  const far = C.placePanel(none, { W: 1004, H: 520, collapsed: false, cam: null, flowW: 0, floors: [{ left: 0, right: 300, top: 340 }] });
+  assert.equal(far.maxH, 360);
+  const tight = C.placePanel(none, { W: 1004, H: 520, collapsed: false, cam: null, flowW: 0, floors: [{ left: 0, right: 2000, top: 100 }] });
+  assert.equal(tight.maxH, 360);
+  const saved = C.placePanel({ ...none, h: 400 }, { W: 1004, H: 520, collapsed: false, cam: null, flowW: 0, floors: [ships] });
+  assert.equal(saved.maxH, 520 - 10 - 34);
+});
