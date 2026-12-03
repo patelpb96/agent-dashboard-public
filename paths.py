@@ -1,7 +1,7 @@
 """Where the dashboard looks for agent data. Every location can be overridden by an environment variable.
 
   CLAUDE_CONFIG_DIR          Claude Code config dir (default ~/.claude); projects/, jobs/, sessions/ live under it
-  CODEX_HOME                 Codex home (default ~/.codex); sessions/ lives under it
+  CODEX_HOME                 Codex home (default ~/.codex); sessions/ and state_*.sqlite live under it
   AGENT_DASH_PI_SESSIONS     Pi session transcripts (default ~/.pi/agent/sessions)
   AGENT_DASH_ANTIGRAVITY_DIR Google Antigravity CLI data: conversations/*.db and conversation_summaries.db
                              (default ~/.gemini/antigravity-cli)

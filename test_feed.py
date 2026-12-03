@@ -42,6 +42,7 @@ class FeedTest(unittest.TestCase):
         patches = [mock.patch.multiple(graph, PROJECTS_DIR=empty, CODEX_SESSIONS_DIR=empty, PI_SESSIONS_DIR=empty,
                                        ANTIGRAVITY_DIR=empty, DSH_DIR=empty, ROSTER_DIR=empty, FEED_DIR=self.root,
                                        SHARED_DIR=None),
+                   mock.patch.object(graph, "agy_processes", return_value=()),
                    mock.patch.object(graph, "RUNTIMES", list(graph.RUNTIMES))]
         for p in patches:
             p.start()

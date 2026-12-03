@@ -55,11 +55,15 @@ biggest groups; hovering a node or a group always names it.
   | Agent | Where it is read from |
   |---|---|
   | Claude Code | `~/.claude/projects`, `~/.claude/jobs`, `~/.claude/sessions` |
-  | Codex CLI | `~/.codex/sessions` |
+  | Codex CLI | `~/.codex/sessions` and thread metadata in the newest `~/.codex/state_*.sqlite` (read-only) |
   | Pi | `~/.pi/agent/sessions` |
   | Google Antigravity CLI (Gemini) | `~/.gemini/antigravity-cli/conversations` |
   | DeepSeek Harness | `~/.dsh/storages/session_projcache/sessions` (the Harness's own per-Session JSON projection) |
   | Anything else | `~/.agent-dashboard/feeds`: any harness, wrapper script or hook can write an [open feed](docs/feed-format.md) |
+
+  Codex uses the newer of the rollout's file time and the thread's update time when both are available.
+  On Windows, an `agy.exe` process appears as **Antigravity · no conversation yet** until a conversation file
+  or its SQLite WAL is newer than the process. The process list is refreshed at most every 15 seconds.
 
   To add your own agent or harness, read [docs/adding-a-runtime.md](docs/adding-a-runtime.md). Usually that is a
   few `python feed.py ...` calls from its hooks, with no dashboard code.
