@@ -21,8 +21,8 @@ agents sets the lastAt of the edge between them (reports, or a "message" edge
 for peers), so hand-offs pulse. A subagent inherits its parent's domain. Cloud
 agents mark the shared files and tools they use as cloud resources in the graph.
 
-Only transcripts changed in the last GRAPH_WINDOW_S are read, and each file is
-re-parsed only when its (mtime, size) changes, like metrics.py.
+Only sessions with activity in the last GRAPH_WINDOW_S are read. Units are
+cached by their file metadata and, where available, runtime liveness signals.
 
 Each agent runtime (Claude Code, Codex, Pi, Antigravity, DeepSeek Harness) is one
 registered Runtime: where its data is, how to find, key and parse it, and its
@@ -38,15 +38,18 @@ import sqlite3
 import stat
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path, PurePath
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
+from agy_processes import agy_processes
 from paths import (ANTIGRAVITY_DIR, CODEX_SESSIONS_DIR, DSH_DIR, FEED_DIR, PI_SESSIONS_DIR, PROJECTS_DIR,
                    ROSTER_DIR, SHARED_DIR)
 GRAPH_WINDOW_S = 6 * 3600   # only transcripts touched in the last 6 h
 ACTIVE_S = 120              # an unanswered call this recent is in flight
-CODEX_ACTIVE_S = 6 * 60      # Codex doesn't have one process id per session; use recent turn events
+CODEX_ACTIVE_S = 6 * 60      # recent thread activity, or turn events without thread metadata
 CODEX_TAIL_BYTES = 4 * 1024 * 1024
 PI_ACTIVE_S = 6 * 60         # Pi session JSONL is updated as messages and tool results are persisted
 PI_TAIL_BYTES = 4 * 1024 * 1024
@@ -1003,12 +1006,13 @@ def _codex_meta(path):
     """Read Codex's first session_meta record without loading the full rollout."""
     try:
         with path.open("rb") as f:
-            entry = json.loads(f.readline().decode("utf-8", errors="replace"))
+            entry = json.loads(f.readline(CODEX_TAIL_BYTES).decode("utf-8", errors="replace"))
     except (OSError, ValueError, RecursionError):
         return {}
-    if entry.get("type") != "session_meta":
+    if not isinstance(entry, dict) or entry.get("type") != "session_meta":
         return {}
-    return entry.get("payload") or {}
+    payload = entry.get("payload")
+    return payload if isinstance(payload, dict) else {}
 
 
 def _codex_args(payload):
@@ -1028,11 +1032,11 @@ def _codex_args(payload):
     return {}, ""
 
 
-def parse_codex_file(path, now=None):
+def parse_codex_file(path, now=None, thread_id=None):
     """Parse a recent Codex rollout into the same agent/resource graph as Claude."""
     now = now or time.time()
     meta = _codex_meta(path)
-    session_id = meta.get("id") or meta.get("session_id") or path.stem
+    session_id = thread_id or meta.get("id") or meta.get("session_id") or path.stem
     agent = "codex:" + str(session_id)
     cwd = meta.get("cwd") or ""
     project = Path(cwd).name if cwd else "Codex session"
@@ -1455,10 +1459,10 @@ def _snake_keys(args):
 ANTIGRAVITY_QUERY_S = 5   # a connection's queries are stopped after this long (a view can be made to run forever)
 
 
-def _sqlite_ro(path, deadline_s=None):
-    """Read-only connection that never creates or changes the file (works while Antigravity writes). Its queries
-    raise sqlite3.OperationalError once deadline_s (default ANTIGRAVITY_QUERY_S) has passed."""
-    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+def _sqlite_ro(path, deadline_s=None, timeout=1):
+    """Read-only connection that never creates or changes the main database file. Its queries raise
+    sqlite3.OperationalError once deadline_s (default ANTIGRAVITY_QUERY_S) has passed."""
+    con = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout)
     deadline = time.monotonic() + (ANTIGRAVITY_QUERY_S if deadline_s is None else deadline_s)
     con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 100)   # every 100 VM steps
     return con
@@ -2037,7 +2041,8 @@ class Runtime:
       parse(unit, key, now, ctx): the bundle. None keeps the older cached parse; DROP forgets it. ctx is a dict
               shared by one pass over this runtime, for a side table loaded at most once and only when something
               is parsed (Antigravity's conversation summaries).
-    A cached unit that find() did not return this pass is dropped.
+    A cached unit that find() did not return this pass is dropped. An optional scan(now) can instead supply
+    (unit, key) pairs directly, for runtimes that combine multiple liveness signals in a single pass.
 
     id is the canonical runtime key (lowercase letters, digits, single hyphens); aliases are other spellings of
     it the page folds into it (provider names, roster domains); color is #rrggbb, or None to let the page hash
@@ -2048,7 +2053,8 @@ class Runtime:
     Without code, a runtime can also appear through an open feed folder: see sync_feeds and docs/feed-format.md.
     """
 
-    def __init__(self, id, label, color, *, roots, find, parse, key=file_key, aliases=(), order=None, source=None):
+    def __init__(self, id, label, color, *, roots, find, parse, key=file_key, aliases=(), order=None, source=None,
+                 scan=None):
         if not runtime_id_ok(id):
             raise ValueError(f"runtime id must be lowercase letters, digits and single hyphens, at most "
                              f"{RUNTIME_ID_MAX} characters, and not a JavaScript built-in name: {id!r}")
@@ -2062,12 +2068,21 @@ class Runtime:
         self.order = order
         self.roots, self.find, self.key, self.parse = roots, find, key, parse
         self.source = source or id
+        self.scan = scan or self._scan_files
         self.feed_folder = None   # set on runtimes made from an open feed folder (sync_feeds)
 
     def discover(self):
         for root in self.roots():
             if root is not None and Path(root).is_dir():
                 yield from self.find(Path(root))
+
+    def _scan_files(self, now):
+        for unit in self.discover():
+            try:
+                key = self.key(unit, now)
+            except Exception:
+                key = DROP
+            yield unit, key
 
     def meta(self):
         return {"id": self.id, "label": self.label, "color": self.color, "aliases": list(self.aliases),
@@ -2101,17 +2116,136 @@ def runtime_meta():
     return [r.meta() for r in sorted(RUNTIMES, key=lambda r: r.order)]
 
 
-def _antigravity_key(path, now):
+def _plain_file_stat(path):
     try:
-        stats = [p.stat() for p in (path, path.with_name(path.name + "-wal")) if p.exists()]
+        st = path.lstat()
     except OSError:
         return None
-    newest = max((st.st_mtime for st in stats), default=0.0)
-    if now - newest > GRAPH_WINDOW_S:
-        return DROP
-    # the presence lock and the "recent" window change with no write to the database, so both are part of the key
-    return (tuple((st.st_mtime, st.st_size) for st in stats), antigravity_present(path.stem),
-            now - newest <= ANTIGRAVITY_ACTIVE_S)
+    return st if _plain(st) and stat.S_ISREG(st.st_mode) else None
+
+
+def _agent_only(provider, agent, label, mtime, is_open, **metadata):
+    node = dict(kind="agent", label=label, name=label, provider=provider, domain=provider, space=provider,
+                environment="local", state="idle" if is_open else "done", mtime=mtime, open=is_open, **metadata)
+    return {"agent": agent, "provider": provider, "nodes": {agent: node}, "edges": {}, "open": {}}
+
+
+CODEX_THREADS_MAX = 4096
+_CODEX_ROLLOUT_UUID = re.compile(r"-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", re.IGNORECASE)
+
+
+class CodexThread(NamedTuple):
+    id: str
+    rollout: str
+    updated: float
+    model: str
+    cwd: str
+    title: str
+
+
+def _codex_threads(home):
+    """Read bounded thread metadata once per refresh. Never open a rollout path from SQLite."""
+    if str(home).startswith(("\\\\", "//")) or not _plain_dir(home):
+        return {}
+    try:
+        candidates = [(st.st_mtime, path) for path in home.glob("state_*.sqlite")
+                      if (st := _plain_file_stat(path)) is not None and st.st_nlink == 1]
+        if not candidates:
+            return {}
+        _, path = max(candidates)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = path.with_name(path.name + suffix)
+            try:
+                st = sidecar.lstat()
+            except FileNotFoundError:
+                continue
+            if not _plain(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return {}
+        with closing(_sqlite_ro(path, deadline_s=0.05, timeout=0)) as con:
+            if not con.execute("""select 1 from sqlite_master where type = 'table' and name = 'threads'
+                                  and sql not like 'CREATE VIRTUAL TABLE%'""").fetchone():
+                return {}
+            # Check created_at/source are present too, without fetching values we don't use.
+            rows = con.execute("""select substr(id, 1, 129), substr(rollout_path, 1, 4096), typeof(created_at),
+                                         updated_at, typeof(source), substr(model_provider, 1, 128),
+                                         substr(cwd, 1, 4096), substr(title, 1, 200)
+                                    from threads order by updated_at desc limit ?""", (CODEX_THREADS_MAX,))
+            out = {}
+            for sid, rollout, _, updated, _, model, cwd, title in rows:
+                if not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
+                    continue
+                updated = _feed_time(updated) if isinstance(updated, (int, float)) else None
+                if updated is not None:
+                    out.setdefault(sid, CodexThread(sid, rollout if isinstance(rollout, str) else "", updated,
+                                                   _feed_text(model, 128), _feed_text(cwd, 4096),
+                                                   _feed_text(title, 200)))
+            return out
+    except (OSError, sqlite3.Error):
+        return {}
+
+
+def _codex_rollouts(root):
+    if str(root).startswith(("\\\\", "//")) or not _plain_dir(root.parent) or not _plain_dir(root):
+        return
+    for folder, dirs, files in os.walk(root):
+        folder = Path(folder)
+        dirs[:] = [name for name in dirs if _plain_dir(folder / name)]
+        for name in files:
+            if name.startswith("rollout-") and name.endswith(".jsonl"):
+                path = folder / name
+                st = _plain_file_stat(path)
+                if st is not None:
+                    yield path, st
+
+
+def _codex_scan(now):
+    root = CODEX_SESSIONS_DIR
+    threads = _codex_threads(root.parent)
+    # Index a row's path as text, never stat/open it. The filename UUID also matches moved rollouts.
+    by_path = {os.path.normcase(os.path.normpath(row.rollout)): row for row in threads.values() if row.rollout}
+    matched = {}
+    for path, st in _codex_rollouts(root):
+        exact = by_path.get(os.path.normcase(os.path.normpath(path)))
+        uuid = _CODEX_ROLLOUT_UUID.search(path.stem)
+        thread = (threads.get(uuid[1]) if uuid else None) or exact
+        if thread is None:
+            if now - st.st_mtime <= GRAPH_WINDOW_S:
+                yield path, (path, st.st_mtime, st.st_size, None, False)
+        else:
+            rank = (thread == exact, st.st_mtime)
+            if thread.id not in matched or rank > matched[thread.id][0]:
+                matched[thread.id] = rank, path, st
+    for sid, thread in threads.items():
+        _, path, st = matched.get(sid, (None, None, None))
+        activity = max(thread.updated, st.st_mtime if st else 0)
+        if now - activity <= GRAPH_WINDOW_S:
+            yield sid, (path, activity, (st.st_mtime, st.st_size) if st else None, thread,
+                        now - activity <= CODEX_ACTIVE_S)
+
+
+def _codex_parse(unit, key, now, ctx):
+    path, activity, _, thread, recent = key
+    if thread is None:
+        return parse_codex_file(path, now)
+    agent = f"codex:{thread.id}"
+    try:
+        parsed = parse_codex_file(path, now, thread.id) if path is not None else None
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        parsed = None
+    if parsed is None:
+        label = thread.title or f"GPT · {Path(thread.cwd).name if thread.cwd else 'Codex session'} · {thread.id[-6:]}"
+        parsed = _agent_only("codex", agent, label, activity, recent)
+    node = parsed["nodes"][agent]
+    node.update(mtime=activity, open=recent, title=thread.title,
+                cwd=node.get("cwd") or thread.cwd or "", model=node.get("model") or thread.model,
+                state=("working" if node.get("state") == "working" else "idle") if recent else "done")
+    parsed["activity"] = activity
+    return parsed
+
+
+def _antigravity_stats(path):
+    return tuple((st.st_mtime, st.st_size) for p in (path, path.with_name(path.name + "-wal"))
+                 if (st := _plain_file_stat(p)) is not None)
 
 
 ANTIGRAVITY_DBS_MAX = 64   # conversation databases read per refresh, newest first
@@ -2120,23 +2254,35 @@ ANTIGRAVITY_DBS_MAX = 64   # conversation databases read per refresh, newest fir
 def _antigravity_find(root):
     """The newest ANTIGRAVITY_DBS_MAX conversation databases (by their own or their -wal file's mtime), in the
     order glob gives them."""
-    found = list(root.glob("*.db"))
+    found = [path for path in root.glob("*.db") if _plain_file_stat(path) is not None]
     if len(found) <= ANTIGRAVITY_DBS_MAX:
         return found
 
     def newest(path):
-        times = []
-        for p in (path, path.with_name(path.name + "-wal")):
-            try:
-                times.append(p.stat().st_mtime)
-            except OSError:
-                pass
-        return max(times, default=0.0)
+        return max((mtime for mtime, _ in _antigravity_stats(path)), default=0.0)
     keep = set(sorted(found, key=newest, reverse=True)[:ANTIGRAVITY_DBS_MAX])
     return [p for p in found if p in keep]
 
 
+def _antigravity_scan(now):
+    root = ANTIGRAVITY_DIR / "conversations"
+    newest = 0.0
+    if not str(root).startswith(("\\\\", "//")) and _plain_dir(ANTIGRAVITY_DIR) and _plain_dir(root):
+        for path in _antigravity_find(root):
+            stats = _antigravity_stats(path)
+            mtime = max((at for at, _ in stats), default=0.0)
+            newest = max(newest, mtime)   # even an aged-out conversation supersedes a process stub
+            if now - mtime <= GRAPH_WINDOW_S:
+                # Include freshness/presence, both of which can change without a database write.
+                yield path, (stats, antigravity_present(path.stem), now - mtime <= ANTIGRAVITY_ACTIVE_S)
+    for pid, started in agy_processes():
+        if started >= newest:
+            yield pid, started
+
+
 def _antigravity_parse(path, key, now, ctx):
+    if isinstance(path, int):
+        return _agent_only("antigravity", f"antigravity:pid:{path}", "Antigravity · no conversation yet", key, True)
     if "summaries" not in ctx:
         ctx["summaries"] = antigravity_summaries()   # once per pass, and only when a conversation changed
     return parse_antigravity_db(path, now, ctx["summaries"].get(path.stem), key[1])
@@ -2156,7 +2302,7 @@ register_runtime(Runtime(
 register_runtime(Runtime(
     "codex", "GPT", "#9a88ff", aliases=("codex-cli", "codex_cli", "openai", "gpt"),
     roots=lambda: [CODEX_SESSIONS_DIR], find=lambda root: root.rglob("rollout-*.jsonl"),
-    parse=lambda path, key, now, ctx: parse_codex_file(path, now)))
+    scan=_codex_scan, parse=_codex_parse))
 register_runtime(Runtime(
     "pi", "Pi", "#62d1c8",
     roots=lambda: [PI_SESSIONS_DIR], find=lambda root: root.rglob("*.jsonl"),
@@ -2164,7 +2310,7 @@ register_runtime(Runtime(
 register_runtime(Runtime(
     "antigravity", "Google", "#ef7fae", aliases=("antigravity-cli", "agy", "google"),
     roots=lambda: [ANTIGRAVITY_DIR / "conversations"], find=_antigravity_find,
-    key=_antigravity_key, parse=_antigravity_parse))
+    scan=_antigravity_scan, parse=_antigravity_parse))
 register_runtime(Runtime(
     "deepseek", "DeepSeek", "#4d6bfe", aliases=("dsh",),
     roots=lambda: [DSH_DIR / "storages" / "session_projcache"], find=lambda root: [root],
@@ -2747,18 +2893,13 @@ class GraphStore:
         cached as empty under its key, so it is tried again only when the unit changes. A runtime whose find
         raises is skipped this pass, its cache left as it was."""
         try:
-            units = list(runtime.discover())
+            units = list(runtime.scan(now))
         except Exception:
             return
         seen, ctx = set(), {}
-        for unit in units:
+        for unit, key in units:
             seen.add(unit)
             slot = (runtime.source, unit)
-            try:
-                key = runtime.key(unit, now)
-            except Exception:
-                self._files.pop(slot, None)
-                continue
             if key is None:
                 continue
             if key is DROP:

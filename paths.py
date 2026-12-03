@@ -1,7 +1,7 @@
 """Where the dashboard looks for agent data. Every location can be overridden by an environment variable.
 
   CLAUDE_CONFIG_DIR          Claude Code config dir (default ~/.claude); projects/, jobs/, sessions/ live under it
-  CODEX_HOME                 Codex home (default ~/.codex); sessions/ lives under it
+  CODEX_HOME                 Codex home (default ~/.codex); sessions/ and state_*.sqlite live under it
   AGENT_DASH_PI_SESSIONS     Pi session transcripts (default ~/.pi/agent/sessions)
   AGENT_DASH_ANTIGRAVITY_DIR Google Antigravity CLI data: conversations/*.db and conversation_summaries.db
                              (default ~/.gemini/antigravity-cli)
@@ -14,6 +14,8 @@
   AGENT_DASH_SIM_ROOT        workspaces for newsroom.py (default ~/newsroom-sim)
   AGENT_DASH_STATE_DIR       where the server records that it is running and how it last stopped
                              (default ~/.agent-dashboard)
+  AGENT_DASH_CHECKS          a check log to browse: YYYY-MM.jsonl month files, optional CHANGELOG.md and
+                             digest/YYYY-MM-DD.md (default ~/Agent_Scans/checks; a missing folder turns it off)
 """
 import os
 from pathlib import Path
@@ -36,3 +38,4 @@ FEED_DIR = _dir("AGENT_DASH_FEED_DIR", HOME / ".agent-dashboard" / "feeds")
 SHARED_DIR = _dir("AGENT_DASH_SHARED_DIR", None)
 SIM_ROOT = _dir("AGENT_DASH_SIM_ROOT", HOME / "newsroom-sim")
 STATE_DIR = _dir("AGENT_DASH_STATE_DIR", HOME / ".agent-dashboard")
+CHECKS_DIR = _dir("AGENT_DASH_CHECKS", HOME / "Agent_Scans" / "checks")

@@ -2179,6 +2179,30 @@
       updateJevLine(now);
     },
     _labels() { return clusterLabels.map(l => ({ ...l })); },
+    // For other page modules. The one agent on the plane whose session id starts with this text (8 to 64
+    // characters), or null when none or more than one does. "codex:<uuid>" and "sub:agent-<hex>" match on the
+    // part after the prefix.
+    findAgent(prefix) {
+      const p = String(prefix || "").toLowerCase();
+      if (p.length < 8 || p.length > 64) return null;
+      let hit = null;
+      for (const n of nodes.values()) {
+        if (!isAgent(n) || !onPlane(n)) continue;
+        const session = String(n.id).toLowerCase().split(":").pop().replace(/^agent-/, "");
+        if (!session.startsWith(p)) continue;
+        if (hit) return null;
+        hit = n;
+      }
+      return hit ? { id: hit.id, name: hit.name || hit.label || hit.id } : null;
+    },
+    // Select an agent on the plane and centre the camera on it; false when it is not on the plane.
+    focusAgent(id) {
+      const n = nodes.get(id);
+      if (!n || !isAgent(n) || !onPlane(n)) return false;
+      selectAgent(n);
+      centerNode(n);
+      return true;
+    },
     init(options) {
       onOpen = options.onOpen || onOpen;
       onWatch = options.onWatch || onWatch;

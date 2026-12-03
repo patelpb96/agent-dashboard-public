@@ -49,7 +49,8 @@ class RuntimeRegistryTest(unittest.TestCase):
         empty = self.dir / "none"
         # Point every built-in runtime at a missing folder, so only the fake one has anything to read.
         self.paths = mock.patch.multiple(graph, PROJECTS_DIR=empty, CODEX_SESSIONS_DIR=empty, PI_SESSIONS_DIR=empty,
-                                         ANTIGRAVITY_DIR=empty, DSH_DIR=empty, ROSTER_DIR=empty)
+                                         ANTIGRAVITY_DIR=empty, DSH_DIR=empty, ROSTER_DIR=empty,
+                                         agy_processes=lambda: ())
         self.paths.start()
         self.addCleanup(self.paths.stop)
         self.registry = mock.patch.object(graph, "RUNTIMES", list(graph.RUNTIMES))   # restored after each test

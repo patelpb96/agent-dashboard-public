@@ -55,11 +55,15 @@ biggest groups; hovering a node or a group always names it.
   | Agent | Where it is read from |
   |---|---|
   | Claude Code | `~/.claude/projects`, `~/.claude/jobs`, `~/.claude/sessions` |
-  | Codex CLI | `~/.codex/sessions` |
+  | Codex CLI | `~/.codex/sessions` and thread metadata in the newest `~/.codex/state_*.sqlite` (read-only) |
   | Pi | `~/.pi/agent/sessions` |
   | Google Antigravity CLI (Gemini) | `~/.gemini/antigravity-cli/conversations` |
   | DeepSeek Harness | `~/.dsh/storages/session_projcache/sessions` (the Harness's own per-Session JSON projection) |
   | Anything else | `~/.agent-dashboard/feeds`: any harness, wrapper script or hook can write an [open feed](docs/feed-format.md) |
+
+  Codex uses the newer of the rollout's file time and the thread's update time when both are available.
+  On Windows, an `agy.exe` process appears as **Antigravity · no conversation yet** until a conversation file
+  or its SQLite WAL is newer than the process. The process list is refreshed at most every 15 seconds.
 
   To add your own agent or harness, read [docs/adding-a-runtime.md](docs/adding-a-runtime.md). Usually that is a
   few `python feed.py ...` calls from its hooks, with no dashboard code.
@@ -117,6 +121,10 @@ folder in your file manager. Network paths (`\\server\share`) are refused.
 The scripts and stylesheet it loads from jsDelivr are pinned by version and by subresource integrity,
 so the browser will not use a file that has changed.
 
+With a check-log folder, the page can also read the check text in it (`/api/checks`). A search there runs
+the pattern in one short-lived child Python process (isolated mode), killed after 2 seconds, so a slow
+pattern cannot hold up the server; it only runs for requests sent by the page itself.
+
 ## Jev circuit
 
 Agents call Jev, a decision model, through the MCP tool `jev_decide` on the server `jev`. The call lands on
@@ -173,8 +181,53 @@ Everything is set with environment variables. All of them are optional.
 | `AGENT_DASH_SHARED_DIR` | unset (off) | A folder your agents use to pass work to each other. When set, every touch inside it is drawn as one shared node instead of many file nodes |
 | `AGENT_DASH_SIM_ROOT` | `~/newsroom-sim` | Workspaces for `newsroom.py` |
 | `AGENT_DASH_STATE_DIR` | `~/.agent-dashboard` | Where the server records that it is running and how it last stopped |
+| `AGENT_DASH_CHECKS` | `~/Agent_Scans/checks` | A check log to browse (see [Check log](#check-log)); a missing folder turns the window off |
 
 All of them are read in [`paths.py`](paths.py).
+
+## Check log
+
+When a check-log folder exists (`AGENT_DASH_CHECKS`, default `~/Agent_Scans/checks`), a small **Checks** chip
+floats on the plane. It shows one square per kind of check (filled when the newest check of that kind found
+something) and how many checks in the last 24 hours had a major finding. Click it to open a window with a
+summary per kind, filters, a list grouped by day, optional graphs, and notes. Nothing shows without the folder.
+
+The folder holds month files `YYYY-MM.jsonl` (one JSON object per line), an optional `CHANGELOG.md` (entries
+start with `## YYYY-MM-DD HH:MM`) and optional day summaries in `digest/YYYY-MM-DD.md`. A row:
+
+```json
+{"ts": "2026-01-15T09:22", "kind": "scan", "tally": "0 major, 1 small", "major": 0, "small": 1,
+ "state": null, "lines": ["Scanner check 09:22 - 0 major, 1 small", "Agents: 2 active, 3 idle", "No change."]}
+```
+
+`ts` is local wall-clock time to the minute; `kind` is a short lower-case name (`[a-z0-9][a-z0-9_-]{0,23}`);
+`major` and `small` are counts of findings; `state` is optional free text about something the check watches;
+`lines` is the reply as sent (at most 80 lines are shown). Rows that do not fit are skipped. To append one:
+
+```python
+import datetime, json, pathlib
+now = datetime.datetime.now()
+row = {"ts": now.strftime("%Y-%m-%dT%H:%M"), "kind": "scan", "tally": "0 major, 0 small", "major": 0, "small": 0,
+       "state": None, "lines": ["Scanner check - 0 major, 0 small"]}
+with open(pathlib.Path.home() / "Agent_Scans" / "checks" / now.strftime("%Y-%m.jsonl"), "a", encoding="utf-8") as f:
+    f.write(json.dumps(row) + "\n")
+```
+
+A state is sorted into a class by its first word (after filler such as "still" or "now"):
+
+| Class | Shown as | First words |
+|---|---|---|
+| blocked | needs you | needs, blocked, stuck, failed, error, crashed, broken, down |
+| working | running | running, working, active, busy, started, building, testing |
+| idle | paused | paused, stopped, idle, waiting, queued, halted, parked |
+| done | done | done, finished, complete, passed, merged, shipped, ok |
+| other | other | anything else |
+
+Filters: the **range** (6h to 30d, or a day picked on the day strip) bounds the time; a **kind** cell shows only
+that kind (the State cell shows every row with a state); **Major only** keeps rows with a major finding;
+**search** is a case-insensitive regular expression over a row's lines. All of them scope the summary, the
+timeline and the list alike. **Fold repeats** folds identical quiet rows of a kind into one run. In the graphs,
+clicking a timeline column narrows only the list to that time span.
 
 ## Naming agents with a roster
 
@@ -225,19 +278,21 @@ Members then install it with the `git clone` command above, and update with `git
 
 | File | What it is |
 |---|---|
-| `server.py` | HTTP server and JSON API (`/api/jobs`, `/api/graph`, `/api/flow`, `/api/waits`, `/api/logs`) |
+| `server.py` | HTTP server and JSON API (`/api/jobs`, `/api/graph`, `/api/flow`, `/api/waits`, `/api/logs`, `/api/checks`, `/api/checks/series`, `/api/checks/days`, `/api/checks/notes`) |
 | `graph.py` | Builds the agent graph from the transcripts. Each runtime is one registered `Runtime` (where its data is, how to find, key and parse it, its label and colour); see its docstring to add one |
 | `metrics.py` | Token, cost and model usage |
 | `waits.py` | How long agents have been waiting on you |
 | `runstate.py` | Records that the server is running, and why it last stopped (`--status`) |
 | `paths.py` | Every folder the dashboard reads, plus the environment overrides |
+| `checks.py` | Reads the check log for `/api/checks` (filters, paging, buckets, notes) |
 | `index.html`, `plane.js` | The page and the 3D view |
 | `jev.js` | The Jev circuit's cue rules (pure; tested with `node --test`) |
 | `filters.js` | The filter bar's rules, the runtime names and colours `/api/graph` sends, and the cube projection (pure; tested with `node --test`) |
+| `checklog.js`, `checklog-panel.js` | The check-log window: its rules (pure; tested with `node --test`) and the window itself |
 | `feed.py` | Writes an open feed, from Python or a hook's command line ([format](docs/feed-format.md)) |
 | `newsroom.py` | Demo workload |
 | `test_*.py` | Unit tests (`python -m unittest discover -p "test_*.py"`) |
-| `jev.test.js`, `filters.test.js`, `runtimes.test.js` | Tests for `jev.js` and `filters.js` (`node --test`, Node 18 or newer) |
+| `jev.test.js`, `filters.test.js`, `runtimes.test.js`, `checklog.test.js` | Tests for `jev.js`, `filters.js` and `checklog.js` (`node --test`, Node 18 or newer) |
 
 ## License
 
